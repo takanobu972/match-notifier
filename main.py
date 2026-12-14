@@ -10,7 +10,6 @@ from bs4 import BeautifulSoup
 
 JST = ZoneInfo("Asia/Tokyo")
 
-# 試合として通知する大会名
 TARGET_KEYWORDS = [
     "明治安田J1",
     "U-21 Jリーグ",
@@ -19,91 +18,119 @@ TARGET_KEYWORDS = [
 ]
 
 
+def normalize_text(text):
+    """空白や改行を統一する"""
+    text = text.replace("\u3000", " ")
+    return " ".join(text.split())
+
+
 def check_today_match():
 
-    # 日本時間で今日の日付を取得
-    today = datetime.datetime.now(JST).date()
+    # 必ず日本時間で日付を取得
+    now = datetime.datetime.now(JST)
+    today = now.date()
 
     year_month_str = today.strftime("%Y%m")
     url = f"https://www.frontale.co.jp/schedule/monthly.php?m={year_month_str}"
 
-    print(f"アクセスするURL: {url}")
-    print(f"確認する今日の日付: {today.strftime('%Y年%m月%d日')}")
+    print("================================")
+    print(f"実行日時（日本時間）: {now}")
+    print(f"確認対象日: {today}")
+    print(f"アクセスURL: {url}")
+    print("================================")
+
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "text/html"
+        }
+    )
 
     try:
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": "Mozilla/5.0",
-                "Accept": "text/html"
-            }
+        with urllib.request.urlopen(req, timeout=30) as response:
+            html = response.read().decode(
+                "utf-8", errors="ignore"
+            )
+
+            print(f"Webページ取得成功: HTTP {response.status}")
+
+    except Exception as e:
+        print(f"Webページ取得失敗: {type(e).__name__}: {e}")
+        raise
+
+    soup = BeautifulSoup(html, "html.parser")
+
+    rows = soup.find_all("tr")
+
+    print(f"取得したテーブル行数: {len(rows)}")
+
+    for row in rows:
+
+        cells = row.find_all(
+            ["td", "th"],
+            recursive=False
         )
 
-        with urllib.request.urlopen(req, timeout=30) as response:
-            html = response.read().decode("utf-8", errors="ignore")
+        if len(cells) < 3:
+            continue
 
-        soup = BeautifulSoup(html, "html.parser")
+        # 1列目の日付を取得
+        day_text = normalize_text(
+            cells[0].get_text(" ", strip=True)
+        )
 
-        # 公式サイトのスケジュール表を調べる
-        rows = soup.find_all("tr")
+        if not re.fullmatch(r"\d{1,2}", day_text):
+            continue
 
-        for row in rows:
+        day_num = int(day_text)
 
-            cells = row.find_all(["td", "th"], recursive=False)
+        if day_num != today.day:
+            continue
 
-            # 日付・曜日・予定の3列がない行はスキップ
-            if len(cells) < 3:
-                continue
-
-            # 1列目から日付を取得
-            day_text = cells[0].get_text(strip=True)
-
-            # 日付が数字だけの行を対象にする
-            if not re.fullmatch(r"\d{1,2}", day_text):
-                continue
-
-            if int(day_text) != today.day:
-                continue
-
-            # 3列目以降から予定を取得
-            schedule_text = " ".join(
+        # 今日の予定を取得
+        schedule_text = normalize_text(
+            " ".join(
                 cell.get_text(" ", strip=True)
                 for cell in cells[2:]
             )
+        )
 
-            schedule_text = " ".join(schedule_text.split())
+        print(f"今日のスケジュール: {schedule_text}")
 
-            print(f"今日の予定を確認: {schedule_text}")
+        # 対象大会を確認
+        matched_keywords = [
+            keyword
+            for keyword in TARGET_KEYWORDS
+            if keyword in schedule_text
+        ]
 
-            # 大会名が含まれているか確認
-            matched_keywords = [
-                keyword for keyword in TARGET_KEYWORDS
-                if keyword in schedule_text
-            ]
+        if not matched_keywords:
+            print("今日の予定に対象大会はありません。")
+            continue
 
-            if not matched_keywords:
-                continue
+        # 試合開始時刻があることも確認
+        if not re.search(r"\d{1,2}:\d{2}", schedule_text):
+            print("試合開始時刻が確認できないためスキップします。")
+            continue
 
-            formatted_date = f"{today.month}月{today.day}日"
+        formatted_date = f"{today.month}月{today.day}日"
 
-            match_info = (
-                "【川崎フロンターレ 試合当日通知】\n\n"
-                f"【日付】\n{formatted_date}\n\n"
-                f"【試合詳細】\n{schedule_text}\n\n"
-                f"公式スケジュール:\n{url}"
-            )
+        match_info = (
+            "【川崎フロンターレ 試合当日通知】\n\n"
+            f"【日付】\n{formatted_date}\n\n"
+            f"【試合詳細】\n{schedule_text}\n\n"
+            f"【対象大会】\n{', '.join(matched_keywords)}\n\n"
+            f"公式スケジュール:\n{url}"
+        )
 
-            print("本日の試合が見つかりました！")
-            print(match_info)
+        print("本日の対象試合を検出しました！")
+        print(match_info)
 
-            return match_info
+        return match_info
 
-        print("本日の対象試合はありません。")
-        return None
-
-    except Exception as e:
-        print(f"スケジュール取得エラー: {type(e).__name__}: {e}")
-        raise
+    print("本日の対象試合はありません。")
+    return None
 
 
 def send_line(match_body):
@@ -122,6 +149,9 @@ def send_line(match_body):
         for uid in user_ids_env.split(",")
         if uid.strip()
     ]
+
+    if not user_ids:
+        raise ValueError("送信先のLINE_USER_IDが空です")
 
     line_url = "https://api.line.me/v2/bot/message/push"
 
@@ -144,43 +174,57 @@ def send_line(match_body):
 
         req = urllib.request.Request(
             line_url,
-            data=json.dumps(data, ensure_ascii=False).encode("utf-8"),
+            data=json.dumps(
+                data,
+                ensure_ascii=False
+            ).encode("utf-8"),
             headers=headers,
             method="POST"
         )
 
         try:
-            with urllib.request.urlopen(req, timeout=30) as response:
-                result = response.read().decode("utf-8", errors="ignore")
+            with urllib.request.urlopen(
+                req,
+                timeout=30
+            ) as response:
+
                 print(
-                    f"LINE送信成功: 宛先={user_id}, "
-                    f"HTTPステータス={response.status}"
+                    f"LINE送信成功: HTTP {response.status}"
                 )
-                print(f"LINE API応答: {result}")
 
         except urllib.error.HTTPError as e:
-            error_body = e.read().decode("utf-8", errors="ignore")
+
+            error_body = e.read().decode(
+                "utf-8",
+                errors="ignore"
+            )
+
             print(f"LINE送信失敗: HTTP {e.code}")
-            print(f"エラー詳細: {error_body}")
+            print(f"詳細: {error_body}")
             raise
 
         except Exception as e:
-            print(f"LINE送信エラー: {type(e).__name__}: {e}")
+
+            print(
+                f"LINE送信エラー: {type(e).__name__}: {e}"
+            )
             raise
 
 
 if __name__ == "__main__":
 
-    print("================================")
-    print("川崎フロンターレ試合日程チェック")
-    print(f"実行日時（日本時間）: {datetime.datetime.now(JST)}")
-    print("================================")
+    print("川崎フロンターレ試合日程チェック開始")
 
-    match_details = check_today_match()
+    try:
+        match_details = check_today_match()
 
-    if match_details:
-        send_line(match_details)
-    else:
-        print("通知対象の試合がないためLINE送信をスキップします。")
+        if match_details:
+            send_line(match_details)
+        else:
+            print("通知対象の試合がないため送信しません。")
+
+    except Exception as e:
+        print(f"処理全体でエラー発生: {e}")
+        raise
 
     print("処理終了")
